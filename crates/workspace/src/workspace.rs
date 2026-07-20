@@ -112,7 +112,7 @@ use serde::Deserialize;
 use session::AppSession;
 use settings::{
     CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
-    update_settings_file,
+    update_settings_file, watch_config_file,
 };
 
 use sqlez::{
@@ -170,6 +170,62 @@ use crate::{
 };
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
+const WINDOW_STATUS_PATH: &str = ".zed/window-status.json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowStatus {
+    emoji: String,
+}
+
+impl Default for WindowStatus {
+    fn default() -> Self {
+        Self {
+            emoji: "○".to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WindowStatusFile {
+    state: Option<String>,
+    emoji: Option<String>,
+    label: Option<String>,
+}
+
+fn parse_window_status(contents: &str) -> WindowStatus {
+    if contents.trim().is_empty() {
+        return WindowStatus::default();
+    }
+
+    let Ok(file) = serde_json::from_str::<WindowStatusFile>(contents) else {
+        return WindowStatus {
+            emoji: "⚠️".to_string(),
+        };
+    };
+
+    if let (Some(emoji), Some(label)) = (file.emoji, file.label)
+        && !emoji.is_empty()
+        && !label.is_empty()
+    {
+        return WindowStatus { emoji };
+    }
+
+    match file.state.as_deref() {
+        Some("idle") | None => WindowStatus::default(),
+        Some("running") => WindowStatus {
+            emoji: "◐".to_string(),
+        },
+        Some("success") => WindowStatus {
+            emoji: "●".to_string(),
+        },
+        Some("failure") | Some("failed") => WindowStatus {
+            emoji: "⊗".to_string(),
+        },
+        Some(_) => WindowStatus {
+            emoji: "⚠️".to_string(),
+        },
+    }
+}
 
 static ZED_WINDOW_SIZE: LazyLock<Option<Size<Pixels>>> = LazyLock::new(|| {
     env::var("ZED_WINDOW_SIZE")
@@ -1390,6 +1446,8 @@ pub struct Workspace {
     app_state: Arc<AppState>,
     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
     _subscriptions: Vec<Subscription>,
+    window_status: WindowStatus,
+    _window_status_watcher: Option<Task<()>>,
     _apply_leader_updates: Task<Result<()>>,
     _observe_current_user: Task<Result<()>>,
     _schedule_serialize_workspace: Option<Task<()>>,
@@ -1526,12 +1584,14 @@ impl Workspace {
                 }
 
                 &project::Event::WorktreeRemoved(_) => {
+                    this.start_window_status_watcher(window, cx);
                     this.update_window_title(window, cx);
                     this.serialize_workspace(window, cx);
                     this.update_history(cx);
                 }
 
                 &project::Event::WorktreeAdded(id) => {
+                    this.start_window_status_watcher(window, cx);
                     this.update_window_title(window, cx);
                     if this
                         .project()
@@ -1799,6 +1859,7 @@ impl Workspace {
         ];
 
         cx.defer_in(window, move |this, window, cx| {
+            this.start_window_status_watcher(window, cx);
             this.update_window_title(window, cx);
             this.show_initial_notifications(cx);
         });
@@ -1841,6 +1902,8 @@ impl Workspace {
             app_state,
             _observe_current_user,
             _apply_leader_updates,
+            window_status: WindowStatus::default(),
+            _window_status_watcher: None,
             _schedule_serialize_workspace: None,
             _serialize_workspace_task: None,
             _schedule_serialize_ssh_paths: None,
@@ -6113,6 +6176,36 @@ impl Workspace {
         self.update_window_title(window, cx);
     }
 
+    fn start_window_status_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._window_status_watcher.take();
+
+        let Some(worktree) = self.project.read(cx).visible_worktrees(cx).next() else {
+            return;
+        };
+        let path = worktree.read(cx).abs_path().join(WINDOW_STATUS_PATH);
+        let fs = self.project.read(cx).fs().clone();
+        let (mut status_rx, watcher) = watch_config_file(cx.background_executor(), fs, path);
+
+        self._window_status_watcher = Some(cx.spawn_in(window, async move |this, cx| {
+            let _watcher = watcher;
+            while let Some(contents) = status_rx.next().await {
+                let status = parse_window_status(&contents);
+                if this
+                    .update_in(cx, |workspace, window, cx| {
+                        if workspace.window_status == status {
+                            return;
+                        }
+                        workspace.window_status = status;
+                        workspace.refresh_window_state(window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// Whether this workspace may write the platform window's title and edited
     /// indicator.
     ///
@@ -6139,7 +6232,7 @@ impl Workspace {
 
     fn apply_window_title(&mut self, window: &mut Window, cx: &mut App) {
         let project = self.project().read(cx);
-        let mut title = String::new();
+        let mut title = format!("{} ", self.window_status.emoji);
 
         for (i, worktree) in project.visible_worktrees(cx).enumerate() {
             let name = worktree.read(cx).root_name_str();
@@ -6150,26 +6243,20 @@ impl Workspace {
             title.push_str(name);
         }
 
-        if title.is_empty() {
-            title = "empty project".to_string();
+        if title == format!("{} ", self.window_status.emoji) {
+            title.push_str("empty project");
         }
 
-        let active_project_path = self.active_item(cx).and_then(|item| item.project_path(cx));
-
-        if let Some(path) = active_project_path.as_ref() {
-            let filename = path.path.file_name().or_else(|| {
-                Some(
-                    project
-                        .worktree_for_id(path.worktree_id, cx)?
-                        .read(cx)
-                        .root_name_str(),
-                )
-            });
-
-            if let Some(filename) = filename {
-                title.push_str(" — ");
-                title.push_str(filename.as_ref());
-            }
+        if let Some(branch_name) = project.active_repository(cx).and_then(|repository| {
+            repository
+                .read(cx)
+                .branch
+                .as_ref()
+                .map(|branch| branch.name().to_string())
+        }) {
+            title.push_str(" [");
+            title.push_str(&branch_name);
+            title.push(']');
         }
 
         if project.is_via_collab() {
@@ -6178,7 +6265,9 @@ impl Workspace {
             title.push_str(" ↗");
         }
 
-        let document_path = active_project_path
+        let document_path = self
+            .active_item(cx)
+            .and_then(|item| item.project_path(cx))
             .as_ref()
             .and_then(|path| project.absolute_path(path, cx));
         window.set_document_path(document_path.as_deref());
