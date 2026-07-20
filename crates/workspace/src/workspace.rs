@@ -1980,6 +1980,7 @@ impl Workspace {
 
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
+        let use_system_window_tabs = WorkspaceSettings::get_global(cx).use_system_window_tabs;
         cx.spawn(async move |cx| {
             let mut paths_to_open = Vec::with_capacity(abs_paths.len());
             for path in abs_paths.into_iter() {
@@ -2179,6 +2180,18 @@ impl Workspace {
                 })?
                 .await
                 .unwrap_or_default();
+
+            if open_mode == OpenMode::NewWindow && use_system_window_tabs {
+                window
+                    .update(cx, |_, window, cx| {
+                        SystemWindowTabController::merge_all_windows(
+                            cx,
+                            window.window_handle().window_id(),
+                        );
+                        window.merge_all_windows();
+                    })
+                    .log_err();
+            }
 
             // Restore default dock state for empty workspaces
             // Only restore if:
