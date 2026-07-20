@@ -172,6 +172,12 @@ use crate::{
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 const WINDOW_STATUS_PATH: &str = ".zed/window-status.json";
+const IDENTITY_EMOJI_FAMILIES: &[&[&str]] = &[
+    &["🟦", "🟪", "🟧", "🟫", "⬛"],
+    &["🔷", "🔶", "🔹", "🔸", "💠"],
+    &["⭐", "🌟", "✨", "💫", "⚡"],
+    &["🧩", "🧱", "🪩", "🔰", "🧿"],
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WindowStatus {
@@ -226,6 +232,28 @@ fn parse_window_status(contents: &str) -> WindowStatus {
             emoji: "⚠️".to_string(),
         },
     }
+}
+
+fn workspace_identity_emoji(project: &Project, cx: &App) -> Option<&'static str> {
+    let worktree = project.visible_worktrees(cx).next()?;
+    let worktree = worktree.read(cx);
+    let name = worktree.root_name_str();
+    let family_index = if name.starts_with("mobile-platform-ios") {
+        0
+    } else if name.starts_with("gaming-native") {
+        1
+    } else {
+        identity_hash(name) % IDENTITY_EMOJI_FAMILIES.len()
+    };
+    let family = IDENTITY_EMOJI_FAMILIES[family_index];
+    let path = worktree.abs_path();
+    Some(family[identity_hash(&path.to_string_lossy()) % family.len()])
+}
+
+fn identity_hash(value: &str) -> usize {
+    value.bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(byte as usize)
+    })
 }
 
 static ZED_WINDOW_SIZE: LazyLock<Option<Size<Pixels>>> = LazyLock::new(|| {
@@ -6302,6 +6330,11 @@ impl Workspace {
     fn apply_window_title(&mut self, window: &mut Window, cx: &mut App) {
         let project = self.project().read(cx);
         let mut title = format!("{} ", self.window_status.emoji);
+
+        if let Some(identity_emoji) = workspace_identity_emoji(&project, cx) {
+            title.push_str(identity_emoji);
+            title.push(' ');
+        }
 
         for (i, worktree) in project.visible_worktrees(cx).enumerate() {
             let name = worktree.read(cx).root_name_str();
