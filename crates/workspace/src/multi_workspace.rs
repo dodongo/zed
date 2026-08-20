@@ -908,19 +908,13 @@ impl MultiWorkspace {
         key: &ProjectGroupKey,
         cx: &App,
     ) -> Option<Vec<Entity<Workspace>>> {
-        let has_group = self.project_groups.iter().any(|group| group.key == *key)
-            || self
-                .retained_workspaces
-                .iter()
-                .any(|workspace| workspace.read(cx).project_group_key(cx) == *key);
-
-        has_group.then(|| {
-            self.retained_workspaces
-                .iter()
-                .filter(|workspace| workspace.read(cx).project_group_key(cx) == *key)
-                .cloned()
-                .collect()
-        })
+        let workspaces = self
+            .workspaces()
+            .filter(|workspace| workspace.read(cx).project_group_key(cx) == *key)
+            .cloned()
+            .collect::<Vec<_>>();
+        (!workspaces.is_empty() || self.project_groups.iter().any(|group| group.key == *key))
+            .then_some(workspaces)
     }
 
     pub fn close_workspace(

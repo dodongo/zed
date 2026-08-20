@@ -25,7 +25,8 @@ use open_path_prompt::{
 };
 use picker::{Picker, PickerDelegate};
 use project::{
-    PathMatchCandidateSet, Project, ProjectPath, WorktreeId, worktree_store::WorktreeStore,
+    DirectoryLister, PathMatchCandidateSet, Project, ProjectPath, WorktreeId,
+    worktree_store::WorktreeStore,
 };
 use project_panel::project_panel_settings::ProjectPanelSettings;
 use settings::Settings;
@@ -60,7 +61,9 @@ actions!(
         SelectPrevious,
         /// Opens the selected file in the editor without dismissing the file finder,
         /// so additional files can be opened in sequence.
-        OpenWithoutDismiss
+        OpenWithoutDismiss,
+        /// Searches workspace files and symbols, and accepts absolute paths.
+        OpenGlobal
     ]
 );
 
@@ -79,6 +82,50 @@ pub fn init(cx: &mut App) {
 }
 
 impl FileFinder {
+    fn open_path_prompt(
+        workspace: &mut Workspace,
+        initial_query: String,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let lister = DirectoryLister::Project(workspace.project().clone());
+        let selected_paths = OpenPathPrompt::prompt_for_open_path_with_query(
+            workspace,
+            lister,
+            Some(initial_query),
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |workspace, cx| {
+            let Some(path) = selected_paths
+                .await
+                .ok()
+                .flatten()
+                .and_then(|paths| paths.into_iter().next())
+            else {
+                return;
+            };
+            let Some(open_task) = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        path,
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .log_err()
+            else {
+                return;
+            };
+            open_task.await.log_err();
+        })
+        .detach();
+    }
+
     fn register(
         workspace: &mut Workspace,
         _window: Option<&mut Window>,
@@ -87,7 +134,7 @@ impl FileFinder {
         workspace.register_action(
             |workspace, action: &workspace::ToggleFileFinder, window, cx| {
                 let Some(file_finder) = workspace.active_modal::<Self>(cx) else {
-                    Self::open(workspace, action.separate_history, window, cx).detach();
+                    Self::open(workspace, action.separate_history, false, window, cx).detach();
                     return;
                 };
 
@@ -99,11 +146,15 @@ impl FileFinder {
                 });
             },
         );
+        workspace.register_action(|workspace, _: &OpenGlobal, window, cx| {
+            Self::open(workspace, false, true, window, cx).detach();
+        });
     }
 
     fn open(
         workspace: &mut Workspace,
         separate_history: bool,
+        open_global: bool,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<()> {
@@ -156,6 +207,7 @@ impl FileFinder {
                             currently_opened_path,
                             history_items.collect(),
                             separate_history,
+                            open_global,
                             window,
                             cx,
                         );
@@ -374,6 +426,7 @@ pub struct FileFinderDelegate {
     search_in_flight: Arc<AtomicBool>,
     history_items: Vec<FoundPath>,
     separate_history: bool,
+    open_global: bool,
     first_update: bool,
     focus_handle: FocusHandle,
     include_ignored: Option<bool>,
@@ -953,6 +1006,7 @@ impl FileFinderDelegate {
         currently_opened_path: Option<FoundPath>,
         history_items: Vec<FoundPath>,
         separate_history: bool,
+        open_global: bool,
         window: &mut Window,
         cx: &mut Context<FileFinder>,
     ) -> Self {
@@ -980,6 +1034,7 @@ impl FileFinderDelegate {
             search_in_flight: Arc::new(AtomicBool::new(false)),
             history_items,
             separate_history,
+            open_global,
             first_update: true,
             focus_handle: cx.focus_handle(),
             include_ignored: FileFinderSettings::get_global(cx).include_ignored,
@@ -1833,6 +1888,27 @@ impl PickerDelegate for FileFinderDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let raw_query = raw_query.trim();
+
+        if self.open_global
+            && let Some(query) = raw_query.strip_prefix('#')
+        {
+            window.dispatch_action(
+                Box::new(workspace::OpenProjectSymbols {
+                    query: query.trim_start().to_owned(),
+                }),
+                cx,
+            );
+            return Task::ready(());
+        }
+
+        if self.open_global && (raw_query.starts_with('~') || Path::new(raw_query).is_absolute()) {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    FileFinder::open_path_prompt(workspace, raw_query.to_owned(), window, cx);
+                })
+                .log_err();
+            return Task::ready(());
+        }
 
         let raw_query = match &raw_query.get(0..2) {
             Some(".\\" | "./") => &raw_query[2..],
